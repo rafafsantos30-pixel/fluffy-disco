@@ -1,0 +1,208 @@
+
+name: REDLINE Performance - Gerar EXE Windows
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
+    paths:
+      - '**/*.zip'
+      - '.github/workflows/build-windows.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Extrair, testar e gerar EXE
+    runs-on: windows-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Baixar repositorio
+        uses: actions/checkout@v4
+
+      - name: Configurar Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Encontrar e validar ZIP
+        id: source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $workspace = $env:GITHUB_WORKSPACE
+
+          $archives = @(
+            Get-ChildItem -LiteralPath $workspace -Filter '*.zip' -File -Recurse -Force |
+            Where-Object {
+              $_.FullName -notmatch '[\\/](\.git|node_modules|release|REDLINE-ARTIFACTS)[\\/]'
+            }
+          )
+
+          if ($archives.Count -eq 0) {
+            throw 'Nenhum ZIP encontrado no repositorio.'
+          }
+
+          $valid = @()
+          $index = 0
+
+          foreach ($archive in $archives) {
+            $index++
+            $extract = Join-Path $env:RUNNER_TEMP "redline-candidate-$index"
+
+            if (Test-Path -LiteralPath $extract) {
+              Remove-Item -LiteralPath $extract -Recurse -Force
+            }
+
+            New-Item -ItemType Directory -Path $extract -Force | Out-Null
+
+            try {
+              Expand-Archive -LiteralPath $archive.FullName -DestinationPath $extract -Force
+
+              $packageFiles = @(
+                Get-ChildItem -LiteralPath $extract -Filter 'package.json' -File -Recurse -Force |
+                Where-Object {
+                  $_.FullName -notmatch '[\\/](node_modules|\.git)[\\/]'
+                }
+              )
+
+              foreach ($packageFile in $packageFiles) {
+                $project = $packageFile.Directory.FullName
+                $pkg = Get-Content -LiteralPath $packageFile.FullName -Raw | ConvertFrom-Json
+
+                if ($pkg.name -ne 'redline-performance') { continue }
+                if (-not $pkg.version -or -not $pkg.scripts.'dist:win') { continue }
+                if (-not $pkg.scripts.build) { continue }
+
+                try {
+                  $versionSort = [version]$pkg.version
+                }
+                catch {
+                  continue
+                }
+
+                $requiredFiles = @(
+                  'index.html',
+                  'vite.config.js',
+                  'src/main.jsx',
+                  'electron/main.cjs',
+                  'electron/preload.cjs',
+                  'assets/redline.ico'
+                )
+
+                $complete = $true
+
+                foreach ($relativePath in $requiredFiles) {
+                  if (-not (Test-Path -LiteralPath (Join-Path $project $relativePath))) {
+                    Write-Warning "Arquivo ausente: $relativePath"
+                    $complete = $false
+                    break
+                  }
+                }
+
+                if (-not $complete) { continue }
+
+                $valid += [PSCustomObject]@{
+                  ArchiveName = $archive.Name
+                  Project = $project
+                  Version = $pkg.version
+                  VersionSort = $versionSort
+                  Modified = $archive.LastWriteTimeUtc
+                }
+
+                Write-Host "Projeto valido: $($archive.Name) - $($pkg.version)"
+              }
+            }
+            catch {
+              Write-Warning "ZIP ignorado: $($archive.Name)"
+            }
+          }
+
+          if ($valid.Count -eq 0) {
+            throw 'Nenhum ZIP contem um projeto REDLINE valido.'
+          }
+
+          $selected = $valid |
+            Sort-Object -Property @(
+              @{ Expression = 'VersionSort'; Descending = $true },
+              @{ Expression = 'Modified'; Descending = $true }
+            ) |
+            Select-Object -First 1
+
+          "project_dir=$($selected.Project)" >> $env:GITHUB_OUTPUT
+          "version=$($selected.Version)" >> $env:GITHUB_OUTPUT
+
+          Write-Host "ZIP selecionado: $($selected.ArchiveName)"
+          Write-Host "Versao: $($selected.Version)"
+
+      - name: Instalar dependencias
+        shell: pwsh
+        env:
+          PROJECT_DIR: ${{ steps.source.outputs.project_dir }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-Location -LiteralPath $env:PROJECT_DIR
+
+          npm install --include=dev --no-audit --no-fund --no-progress
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Falha ao instalar dependencias."
+          }
+
+      - name: Executar testes e gerar EXE
+        shell: pwsh
+        env:
+          PROJECT_DIR: ${{ steps.source.outputs.project_dir }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-Location -LiteralPath $env:PROJECT_DIR
+
+          npm run dist:win
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Falha nos testes ou na compilacao."
+          }
+
+      - name: Verificar EXE gerado
+        shell: pwsh
+        env:
+          PROJECT_DIR: ${{ steps.source.outputs.project_dir }}
+          VERSION: ${{ steps.source.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $releaseDir = Join-Path $env:PROJECT_DIR 'release'
+          $expectedExe = Join-Path $releaseDir "REDLINE-Performance-$env:VERSION-Windows.exe"
+
+          if (-not (Test-Path -LiteralPath $expectedExe -PathType Leaf)) {
+            $found = @(Get-ChildItem -LiteralPath $releaseDir -Filter '*.exe' -File -ErrorAction SilentlyContinue)
+
+            if ($found.Count -gt 0) {
+              $names = ($found | ForEach-Object { $_.Name }) -join ', '
+              throw "EXE esperado nao encontrado. Encontrados: $names"
+            }
+
+            throw 'Nenhum EXE foi gerado.'
+          }
+
+          $exe = Get-Item -LiteralPath $expectedExe
+
+          if ($exe.Length -lt 1MB) {
+            throw 'O EXE parece incompleto.'
+          }
+
+          Write-Host "EXE validado: $($exe.Name)"
+          Write-Host "Tamanho: $([math]::Round($exe.Length / 1MB, 2)) MB"
+
+      - name: Disponibilizar EXE para download
+        uses: actions/upload-artifact@v4
+        with:
+          name: REDLINE-Performance-${{ steps.source.outputs.version }}-Windows
+          path: ${{ steps.source.outputs.project_dir }}/release/REDLINE-Performance-${{ steps.source.outputs.version }}-Windows.exe
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
